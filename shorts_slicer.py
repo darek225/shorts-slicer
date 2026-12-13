@@ -17,6 +17,7 @@ How activity is scored:
 import argparse
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -79,7 +80,7 @@ def probe(path):
     return duration, int(width), int(height), has_audio
 
 
-def audio_scores(path, duration, bucket_count):
+def audio_scores(path, bucket_count):
     """RMS level per bucket, normalised to 0..1. Returns None if unusable."""
     scores = [0.0] * bucket_count
     with tempfile.TemporaryDirectory(prefix="shorts-slicer-") as tmp:
@@ -190,8 +191,6 @@ def pick_windows(duration, length, count, bucket_scores):
         if all(start + length <= p - 1e-9 or start >= p + length - 1e-9 for p in picked):
             picked.append(start)
 
-    if bucket_scores is None and len(picked) > count:
-        picked = picked[:count]
     return sorted(picked)
 
 
@@ -231,8 +230,13 @@ def cut_clip(source, start, length, dest, geometry):
         str(dest),
     ])
     if result.returncode != 0 or not dest.exists():
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
         detail = (result.stderr or "").strip().splitlines()
-        suffix = f": {detail[-1]}" if detail else ""
+        suffix = f": {detail[-1][:200]}" if detail else ""
         raise ValueError(f"ffmpeg failed cutting clip at {start:.1f}s{suffix}")
 
 
@@ -242,7 +246,7 @@ def parse_args(argv=None):
         description="Cut the most active moments of a video into vertical 9:16 clips.",
     )
     parser.add_argument("input", help="input video file")
-    parser.add_argument("-n", "--count", type=int, default=5,
+    parser.add_argument("-n", "--count", "--clips", dest="count", type=int, default=5,
                         help="number of clips to cut (default: 5)")
     parser.add_argument("-l", "--length", type=float, default=30.0,
                         help="clip length in seconds (default: 30)")
@@ -264,8 +268,12 @@ def main(argv=None):
             return fail(f"{tool} not found on PATH. Install ffmpeg first.")
 
     source = Path(args.input)
-    if not source.is_file():
+    if not source.exists():
         return fail(f"input file not found: {args.input}")
+    if not source.is_file():
+        return fail(f"input is not a file: {args.input}")
+    if source.stat().st_size == 0:
+        return fail(f"input file is empty: {args.input}")
 
     try:
         duration, width, height, has_audio = probe(source)
@@ -275,30 +283,57 @@ def main(argv=None):
 
     bucket_count = max(1, int(math.ceil(duration / BUCKET_SECONDS)))
     combined = None
+    used_audio = False
+    used_scene = False
     if has_audio:
-        audio = audio_scores(source, duration, bucket_count)
+        audio = audio_scores(source, bucket_count)
         if audio is not None:
             combined = audio
+            used_audio = True
     scene = scene_scores(source, bucket_count)
     if scene is not None:
+        used_scene = True
         if combined is None:
             combined = scene
         else:
             combined = [a + s for a, s in zip(combined, scene)]
 
+    if used_audio and used_scene:
+        scoring = "audio loudness + scene changes"
+    elif used_audio:
+        scoring = "audio loudness"
+    elif used_scene:
+        scoring = "scene changes only"
+    else:
+        scoring = "no audio or scene signal, windows spread from the start"
+
     starts = pick_windows(duration, args.length, args.count, combined)
-    if len(starts) < args.count:
-        print(f"note: only {len(starts)} non-overlapping {args.length:g}s window(s) "
-              f"fit in a {duration:.1f}s video, cutting {len(starts)} clip(s)")
 
     out_dir = Path(args.output_dir)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return fail(f"cannot create output directory '{out_dir}': {exc}")
+        return fail(f"cannot create output directory '{out_dir}': {exc.strerror or exc}")
+    if not out_dir.is_dir():
+        return fail(f"output path is not a directory: {out_dir}")
+    # mkdir succeeds on an existing read-only directory, so check writability here.
+    if not os.access(out_dir, os.W_OK):
+        return fail(f"output directory is not writable: {out_dir}")
 
-    print(f"source: {source} ({width}x{height}, {duration:.1f}s)")
-    print(f"output: {geometry[4]}x{geometry[5]} clips in {out_dir}")
+    print(f"Input: {source} ({width}x{height}, {duration:.1f}s, audio: {'yes' if has_audio else 'no'})")
+    if not has_audio:
+        print("Note: no audio track found, falling back to scene changes only.")
+    print(f"Scoring: {scoring}")
+    if duration <= args.length:
+        print(f"Note: video is {duration:.1f}s, shorter than the requested clip length "
+              f"({args.length:g}s). Cutting 1 clip of {duration:.1f}s.")
+    elif len(starts) < args.count:
+        print(f"Note: only {len(starts)} non-overlapping {args.length:g}s window(s) "
+              f"fit in a {duration:.1f}s video, cutting {len(starts)} clip(s).")
+    moments = ", ".join(f"{s:.1f}s" for s in starts)
+    print(f"Moments chosen: {moments}")
+    print(f"Output size: {geometry[4]}x{geometry[5]} (9:16)")
+    print("Clips:")
     for index, start in enumerate(starts, start=1):
         dest = out_dir / f"clip_{index:02d}.mp4"
         clip_len = min(args.length, duration - start)
@@ -306,7 +341,8 @@ def main(argv=None):
             cut_clip(source, start, clip_len, dest, geometry)
         except ValueError as exc:
             return fail(str(exc))
-        print(f"clip_{index:02d}.mp4  start={start:.1f}s  length={clip_len:.1f}s")
+        print(f"  {dest} (start {start:.1f}s, length {clip_len:.1f}s)")
+    print(f"Done: {len(starts)} clip(s) written to {out_dir}")
     return 0
 
 
